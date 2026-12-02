@@ -1,30 +1,33 @@
 === UnlockDesign AdCombo Auto Affiliate ===
 Requires at least: 6.2
 Requires PHP: 7.4
-Stable tag: 1.0.0
+Stable tag: 1.1.0
 License: GPL-2.0-or-later
 
 == Installation ==
 
 1. Open WordPress Admin → Plugins → Add New → Upload Plugin. Upload the ZIP and activate it.
-2. Open AdCombo Affiliate in the sidebar. Enter your publisher account's AdCombo Offers API URL and authentication details. Enter the OpenAI and Gemini API keys. OpenAI is the default primary provider, and Gemini takes over if OpenAI returns an error or unusable copy. You can reverse the order.
-3. Save settings and run each connection test. The AI tests make small generation requests. AdCombo Test shows how many offers are available and how many have a language and tracking link.
+2. Open AdCombo Affiliate in the sidebar. The default AdCombo Offers API URL is https://api.adcombo.com/offer/info/?per_page=100&page=1 with `api_key` query authentication. Enter the AdCombo, OpenAI and Gemini API keys. OpenAI is the default primary provider, and Gemini takes over if OpenAI returns an error or unusable copy. You can reverse the order.
+3. Save settings and run each connection test. The AI tests make small generation requests. Test AdCombo reports how many non-Bangladesh offer-country entries on the configured page have tracking links.
 4. Generate a test draft. Review the language, price, image, affiliate disclosure, CTA and Rank Math metadata. Rank Math is required to display and use its SEO fields.
-5. Choose a post author and start time, enable Daily Automation, then save. The default start time is 09:00 in Settings → General's site time zone. WP-Cron checks every 10 minutes and creates one draft at a time, up to three successful scheduled drafts per site date. Manual drafts are additional. Scheduled runs depend on WordPress receiving requests or on a host running WP-Cron.
+5. Choose an author who can publish posts and a start time, enable Daily Automation, then save. The default start time is 09:00 in the site's time zone. WP-Cron checks every 10 minutes and publishes up to three scheduled posts per site date. The manual test always creates a draft. Scheduled runs depend on WordPress receiving requests or on a host running WP-Cron.
+6. When upgrading from 1.0.0, check Daily Automation. An enabled schedule will now publish automatically. Previously generated drafts keep their status.
 
 == Offers and tracking ==
 
-Use the HTTPS JSON GET offer feed supplied for your AdCombo publisher account. The API endpoint, authentication scheme and account access must be confirmed for your account. Supply the key in the separate field and choose query parameter, bearer token, named header or no authentication. If the provider uses pagination, the plugin processes the response at the configured URL. Configure feed filters or page size in the URL as needed.
+Use the HTTPS JSON GET offer feed supplied for your AdCombo publisher account. The default AdCombo endpoint is scanned in batches of up to five pages per cron check. Larger catalogs can take multiple checks before the first post is published. The completed catalog is reused for six hours. Custom feed URLs use the configured response. Connection tests and manual drafts use the configured page.
 
-The feed must provide an offer ID, product name and ISO two-letter country code. It can also provide a description, language, image, product price, currency, status and an affiliate tracking URL. Use a published tracking URL copied from your AdCombo campaign when the feed does not provide one. Add it to Tracking link overrides as 12345=https://your-tracking-domain.example/path or 12345:BD=https://your-tracking-domain.example/path. Each offer/market needs a tracking link and language before a draft can be generated. Open the publisher account's Offers tab to locate campaign tracking links.
+The feed must provide an offer ID, product name and ISO two-letter country code. It can also provide a description, language, image, product price, currency, status and an affiliate tracking URL. Use a published tracking URL copied from your AdCombo campaign when the feed does not provide one. Add it to Tracking link overrides as 12345=https://your-tracking-domain.example/path or 12345:MX=https://your-tracking-domain.example/path. Each offer and market needs a tracking link before it can be used. Bangladesh (`BD`) is excluded from both scheduled and manual generation.
 
-The plugin recognizes common field names. Set an optional JSON field map for a different response. The `list` path starts at the response root. Other paths are relative to each offer row. Supported keys are `list`, `id`, `name`, `country`, `tracking_url`, `image`, `price`, `currency`, `description`, `language`, and `status`.
+The plugin recognizes common field names. Set an optional JSON field map for a different response. The `list` path starts at the response root. Other paths are relative to each offer row. Supported keys are `list`, `id`, `name`, `country`, `tracking_url`, `image`, `price`, `currency`, `description`, `language`, `status`, `sales`, `conversion_rate`, and `approval_rate`.
 
 Example: {"list":"data.results","id":"offerId","name":"product.title","country":"geo.code","tracking_url":"tracking.link","image":"product.photo","price":"retail.amount","currency":"retail.currency"}
 
-The country/language field optionally restricts which countries are eligible. Enter one pair per line, such as BD=Bengali or MX=Spanish. With no custom map, the plugin uses the feed's language when available and otherwise uses built-in country defaults. A feed should provide country-specific rows when an offer has different prices or tracking links by country.
+The plugin ranks offers by positive sales totals, conversion rates and approval rates when these data are available in the feed. With no performance data, it prioritizes offers with complete descriptions, images and prices. This fallback ranks the quality of the available listing data. It does not measure or predict sales.
 
-Prices are taken from the offers feed. Images are fetched into the media library when an eligible image URL is provided. Check use rights and review generated copy, offer pricing and availability before publishing. Drafts of the same offer ID and country are skipped while the original post still exists, including in Trash.
+Country language overrides change the language for listed countries. Other eligible countries remain available. Enter one pair per line, such as MX=Spanish. The default language comes from the feed or built-in country defaults, with English used when no country default is available. A feed should provide country-specific rows or use country-specific overrides when prices or tracking links differ by country.
+
+Prices are taken from the offers feed. Images are fetched into the media library when an eligible image URL is provided. Generated posts of the same offer ID and country are skipped while the original post still exists, including in Trash.
 
 == API keys and data ==
 

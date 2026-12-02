@@ -6,8 +6,8 @@ defined('ABSPATH') || exit;
 
 function country_language(array $offer, array $countries): string {
     $country = $offer['country'];
-    if ($countries) {
-        return $countries[$country] ?? '';
+    if (isset($countries[$country])) {
+        return $countries[$country];
     }
     if ($offer['language'] !== '') {
         return $offer['language'];
@@ -33,7 +33,26 @@ function country_language(array $offer, array $countries): string {
             return $language;
         }
     }
-    return '';
+    return 'English';
+}
+
+function rank_offers(array $offers): array {
+    usort($offers, static function (array $left, array $right): int {
+        foreach (['sales', 'conversion_rate', 'approval_rate'] as $metric) {
+            $comparison = $right['performance'][$metric] <=> $left['performance'][$metric];
+            if ($comparison !== 0) {
+                return $comparison;
+            }
+        }
+        foreach (['description', 'image', 'price'] as $field) {
+            $comparison = ($right[$field] !== '') <=> ($left[$field] !== '');
+            if ($comparison !== 0) {
+                return $comparison;
+            }
+        }
+        return strcmp($left['id'] . ':' . $left['country'], $right['id'] . ':' . $right['country']);
+    });
+    return $offers;
 }
 
 function record(string $level, string $message, int $post_id = 0): void {
@@ -120,7 +139,7 @@ function feature_image(int $post_id, string $url, string $name): void {
     }
 }
 
-function save_draft(array $offer, string $language, array $copy, int $author, string $mode, string $day) {
+function save_draft(array $offer, string $language, array $copy, int $author) {
     $html = '<p><small>' . esc_html($copy['disclosure']) . '</small></p>' . "\n";
     $html .= '<p>' . esc_html($copy['intro']) . '</p>' . "\n";
     foreach ($copy['sections'] as $section) {
@@ -139,7 +158,7 @@ function save_draft(array $offer, string $language, array $copy, int $author, st
             '_udaca_offer_key' => hash('sha256', $offer['id'] . '|' . $offer['country']),
             '_udaca_offer_id' => $offer['id'], '_udaca_country' => $offer['country'], '_udaca_language' => $language,
             '_udaca_price' => $offer['price'], '_udaca_currency' => $offer['currency'], '_udaca_tracking_url' => $offer['link'],
-            '_udaca_provider' => $copy['provider'], '_udaca_scheduled_day' => $mode === 'scheduled' ? $day : '',
+            '_udaca_provider' => $copy['provider'],
             'rank_math_title' => $copy['seo_title'], 'rank_math_description' => $copy['seo_description'],
             'rank_math_focus_keyword' => $copy['keyword'],
         ],
@@ -162,7 +181,7 @@ function generate(array $config, string $offer_id, string $country, string $mode
     }
     try {
         $result = generate_locked($config, $offer_id, $country, $mode);
-        if (is_wp_error($result) && $result->get_error_code() !== 'daily_limit') {
+        if (is_wp_error($result) && !in_array($result->get_error_code(), ['daily_limit', 'catalog_pending'], true)) {
             record('error', ucfirst($mode) . ': ' . $result->get_error_message());
         }
         return $result;
@@ -178,19 +197,22 @@ function generate_locked(array $config, string $offer_id, string $country, strin
         $tally = get_option('udaca_daily_tally', []);
         $scheduled_count = max($tally[$day] ?? 0, count(matching_posts('_udaca_scheduled_day', $day, DAILY_LIMIT)));
         if ($scheduled_count >= DAILY_LIMIT) {
-            return new \WP_Error('daily_limit', 'Today’s three scheduled drafts have already been created.');
+            return new \WP_Error('daily_limit', 'Today’s three scheduled posts have already been generated.');
         }
     }
     $author = $mode === 'manual' ? get_current_user_id() : (int) $config['author'];
-    if (!$author || !user_can($author, 'edit_posts')) {
-        return new \WP_Error('author', 'Save a valid post author in Settings.');
+    if (!$author || !user_can($author, $mode === 'scheduled' ? 'publish_posts' : 'edit_posts')) {
+        return new \WP_Error('author', 'Save a scheduled author who can publish posts.');
     }
-    $offers = offers($config);
+    if ($country === 'BD') {
+        return new \WP_Error('excluded_country', 'Bangladesh offers are excluded. Choose another country.');
+    }
+    $offers = offers($config, $mode === 'scheduled');
     if (is_wp_error($offers)) {
         return $offers;
     }
     $countries = parse_countries($config['countries']);
-    foreach ($offers as $offer) {
+    foreach (rank_offers($offers) as $offer) {
         if (($offer_id !== '' && $offer['id'] !== $offer_id) || ($country !== '' && $offer['country'] !== $country)) {
             continue;
         }
@@ -202,15 +224,23 @@ function generate_locked(array $config, string $offer_id, string $country, strin
         if (is_wp_error($copy)) {
             return $copy;
         }
-        $post = save_draft($offer, $language, $copy, $author, $mode, $day);
+        $post = save_draft($offer, $language, $copy, $author);
         if (is_wp_error($post) || !$post) {
             return new \WP_Error('save', 'WordPress could not save the draft.');
         }
+        feature_image($post, $offer['image'], $offer['name']);
         if ($mode === 'scheduled') {
+            update_post_meta($post, '_udaca_scheduled_day', $day);
+            $published = wp_update_post(['ID' => $post, 'post_status' => 'publish'], true);
+            if (is_wp_error($published) || !$published || get_post_status($post) !== 'publish') {
+                delete_post_meta($post, '_udaca_scheduled_day');
+                record('error', 'WordPress kept the scheduled post as a draft because it could not publish it.', $post);
+                return new \WP_Error('publish', 'WordPress could not publish the scheduled post.');
+            }
             update_option('udaca_daily_tally', [$day => $scheduled_count + 1], false);
         }
-        record('created', sprintf('%s draft for offer %s (%s) using %s.', ucfirst($mode), $offer['id'], $offer['country'], ucfirst($copy['provider'])), $post);
-        feature_image($post, $offer['image'], $offer['name']);
+        $event = $mode === 'scheduled' ? 'Published' : 'Created draft for';
+        record('created', sprintf('%s offer %s (%s) using %s.', $event, $offer['id'], $offer['country'], ucfirst($copy['provider'])), $post);
         return $post;
     }
     return new \WP_Error('no_offer', 'No new eligible offer was found. Check the offer ID, country and tracking links. Existing drafts and trashed posts are skipped.');

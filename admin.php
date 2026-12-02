@@ -84,7 +84,7 @@ function clean_settings(array $input, array $config) {
             return new \WP_Error('settings', 'Enter the field map as a JSON object.');
         }
         foreach ($paths as $key => $path) {
-            if (!in_array($key, ['list', 'id', 'name', 'country', 'tracking_url', 'image', 'price', 'currency', 'description', 'language', 'status'], true)
+            if (!in_array($key, ['list', 'id', 'name', 'country', 'tracking_url', 'image', 'price', 'currency', 'description', 'language', 'status', 'sales', 'conversion_rate', 'approval_rate'], true)
                 || !is_string($path) || !preg_match('/^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/D', $path)) {
                 return new \WP_Error('settings', 'The field map contains an unsupported key or invalid dot path.');
             }
@@ -92,10 +92,10 @@ function clean_settings(array $input, array $config) {
     }
     $config['author'] = absint($input['author'] ?? 0);
     $config['enabled'] = !empty($input['enabled']);
-    if ($config['enabled'] && (!$config['endpoint'] || !user_can($config['author'], 'edit_posts')
+    if ($config['enabled'] && (!$config['endpoint'] || !user_can($config['author'], 'publish_posts')
         || ($config['auth'] !== 'none' && !secret($config, 'adcombo_key'))
         || (!secret($config, 'openai_key') && !secret($config, 'gemini_key')))) {
-        return new \WP_Error('settings', 'To enable daily automation, enter the Offers API URL, the required AdCombo key, at least one AI key and a valid author.');
+        return new \WP_Error('settings', 'To enable automatic publishing, enter the Offers API URL, the required AdCombo key, at least one AI key and an author who can publish posts.');
     }
     return $config;
 }
@@ -110,7 +110,7 @@ function test_service(string $service, array $config): array {
         $ready = count(array_filter($result, static function (array $offer) use ($countries): bool {
             return $offer['link'] !== '' && country_language($offer, $countries) !== '';
         }));
-        return [$ready ? 'success' : 'warning', sprintf('AdCombo returned %d offer-country entries. %d have a tracking link and configured language.', count($result), $ready), 0];
+        return [$ready ? 'success' : 'warning', sprintf('This page returned %d non-Bangladesh offer-country entries. %d have an affiliate tracking link.', count($result), $ready), 0];
     }
     $result = ai_request($service, $config, 'Return exactly this JSON object: {"connected":true}');
     if (is_wp_error($result)) {
@@ -213,13 +213,13 @@ function screen(): void {
     select_field('primary', 'Primary AI provider', $config['primary'], ['openai' => 'OpenAI', 'gemini' => 'Gemini']);
     field('openai_model', 'OpenAI model', $config);
     field('gemini_model', 'Gemini model', $config);
-    field('countries', 'Country and language', $config, 'One per line, for example BD=Bengali. Leave blank to use language data from the offer or built-in country defaults.', 'textarea');
+    field('countries', 'Country language overrides', $config, 'Optional. One override per line, such as MX=Spanish. All eligible countries remain available except Bangladesh.', 'textarea');
     field('links', 'Tracking link overrides', $config, 'One per line. Use OFFER_ID=URL or OFFER_ID:CC=URL for a country-specific campaign link.', 'textarea');
     field('paths', 'Offer JSON field map', $config, 'Optional. Example {"list":"data.results","name":"product.title","country":"geo.code"}. See readme.txt for supported keys.', 'textarea');
-    field('start', 'Start checking for drafts after', $config, 'Site time zone: ' . wp_timezone_string() . '. Drafts are queued one at a time, up to three per site day.', 'time');
+    field('start', 'Start checking for offers after', $config, 'Site time zone: ' . wp_timezone_string() . '. The catalog is scanned in batches, then up to three posts are published per site day.', 'time');
     echo '<tr><th scope="row"><label for="udaca-author">Scheduled post author</label></th><td>';
-    wp_dropdown_users(['name' => 'author', 'id' => 'udaca-author', 'capability' => 'edit_posts', 'selected' => $config['author'] ?: get_current_user_id()]);
-    echo '</td></tr><tr><th scope="row">Daily automation</th><td><label><input type="checkbox" name="enabled" value="1"' . checked($config['enabled'], true, false) . '> Create three drafts per day when eligible offers are available</label>';
+    wp_dropdown_users(['name' => 'author', 'id' => 'udaca-author', 'capability' => 'publish_posts', 'selected' => $config['author'] ?: get_current_user_id()]);
+    echo '</td></tr><tr><th scope="row">Daily automation</th><td><label><input type="checkbox" name="enabled" value="1"' . checked($config['enabled'], true, false) . '> Publish up to three international posts per day when eligible offers are available</label>';
     if ($next) {
         echo '<p class="description">Next WordPress check: ' . esc_html(wp_date('Y-m-d H:i', $next)) . '</p>';
     }

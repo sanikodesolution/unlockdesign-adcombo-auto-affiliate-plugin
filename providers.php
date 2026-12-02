@@ -64,7 +64,13 @@ function http_url($value, bool $https_only = false): string {
     return $url;
 }
 
-function offers(array $config) {
+function is_adcombo_catalog(string $url): bool {
+    $parts = wp_parse_url($url);
+    return strtolower($parts['host'] ?? '') === 'api.adcombo.com'
+        && rtrim($parts['path'] ?? '', '/') === '/offer/info';
+}
+
+function offers(array $config, bool $scan_catalog = false) {
     $url = http_url($config['endpoint'], true);
     if (!$url || wp_parse_url($url, PHP_URL_FRAGMENT) !== null) {
         return new \WP_Error('feed_settings', 'Enter the HTTPS AdCombo Offers API URL in Settings.');
@@ -81,11 +87,55 @@ function offers(array $config) {
     } elseif ($config['auth'] === 'header') {
         $headers[$config['parameter']] = $key;
     }
+    if ($scan_catalog && is_adcombo_catalog($url)) {
+        return catalog_offers($config, $url, $headers, $key);
+    }
     $data = request_json('AdCombo', $url, ['headers' => $headers]);
     if (is_wp_error($data)) {
         return $data;
     }
+    return normalize_offers($config, $data, $key);
+}
 
+function catalog_offers(array $config, string $url, array $headers, string $key) {
+    $signature = hash('sha256', serialize([$url, $headers, $config['paths'], $config['links']]));
+    $scan = get_transient('udaca_catalog');
+    if (!is_array($scan) || $scan['signature'] !== $signature) {
+        $scan = ['signature' => $signature, 'page' => 1, 'count' => 0, 'offers' => [], 'complete' => false];
+    }
+    if ($scan['complete']) {
+        return $scan['offers'];
+    }
+    $started = microtime(true);
+    for ($batch = 0; $batch < 5 && microtime(true) - $started < 9; $batch++) {
+        $page_url = add_query_arg(['page' => $scan['page'], 'per_page' => 100], $url);
+        $data = request_json('AdCombo', $page_url, ['headers' => $headers, 'timeout' => 12]);
+        if (is_wp_error($data)) {
+            return $data;
+        }
+        $page_offers = normalize_offers($config, $data, $key, true);
+        if (is_wp_error($page_offers)) {
+            return $page_offers;
+        }
+        // Only actionable offers need to be retained across cron requests.
+        foreach ($page_offers as $offer) {
+            if ($offer['link'] !== '') {
+                $scan['offers'][$offer['id'] . ':' . $offer['country']] = $offer;
+            }
+        }
+        $received = is_array($data['offers'] ?? null) ? count($data['offers']) : count($page_offers);
+        $scan['count'] += $received;
+        $scan['page']++;
+        $scan['complete'] = $received === 0 || (isset($data['total']) ? $scan['count'] >= (int) $data['total'] : $received < 100);
+        set_transient('udaca_catalog', $scan, $scan['complete'] ? 6 * HOUR_IN_SECONDS : DAY_IN_SECONDS);
+        if ($scan['complete']) {
+            return $scan['offers'];
+        }
+    }
+    return new \WP_Error('catalog_pending', 'AdCombo catalog scan will continue at the next WordPress check.');
+}
+
+function normalize_offers(array $config, array $data, string $key, bool $scanning = false) {
     $mapping = json_decode($config['paths'], true) ?: [];
     $rows = $data;
     if (isset($mapping['list'])) {
@@ -112,6 +162,7 @@ function offers(array $config) {
         }
     }
     $normalized = [];
+    $valid_market = false;
     foreach ($rows as $row) {
         if (!is_array($row)) {
             continue;
@@ -138,10 +189,14 @@ function offers(array $config) {
             if (!preg_match('/^[A-Z]{2}$/D', $country)) {
                 continue;
             }
+            $valid_market = true;
+            if ($country === 'BD') {
+                continue;
+            }
             $link = http_url($links[$id . ':' . $country] ?? $links[$id] ?? feed_value($row, 'tracking_url', $mapping, ['tracking_url', 'tracking_link', 'affiliate_url', 'affiliate_link', 'tracking.url']));
             $image = http_url(feed_value($row, 'image', $mapping, ['image_url', 'image.url', 'image', 'preview_image', 'product.image_url']));
-            $price = feed_text(feed_value($row, 'price', $mapping, ['retail_price', 'sale_price', 'product_price', 'price.amount', 'price.value', 'price']));
-            $currency = strtoupper(feed_text(feed_value($row, 'currency', $mapping, ['price.currency', 'currency', 'currency_code'])));
+            $price = feed_text(feed_value($row, 'price', $mapping, ["total_price.$country.0.price_raw", 'total_price.default.0.price_raw', 'retail_price', 'sale_price', 'product_price', 'price.amount', 'price.value', 'price']));
+            $currency = strtoupper(feed_text(feed_value($row, 'currency', $mapping, ["total_price.$country.0.currency", 'total_price.default.0.currency', 'price.currency', 'currency', 'currency_code'])));
             $description = feed_text(feed_value($row, 'description', $mapping, ['description', 'product.description', 'short_description']));
             $language = feed_text(feed_value($row, 'language', $mapping, ['language', 'locale', 'lang']));
             if ($key !== '' && strpos(rawurldecode($link), $key) !== false) {
@@ -150,10 +205,15 @@ function offers(array $config) {
             if ($key !== '' && strpos(rawurldecode($image), $key) !== false) {
                 $image = '';
             }
-            $normalized[] = compact('id', 'name', 'country', 'link', 'image', 'price', 'currency', 'description', 'language');
+            $performance = [];
+            foreach (['sales' => ['sales', 'approved_sales', 'metrics.sales'], 'conversion_rate' => ['conversion_rate', 'metrics.conversion_rate'], 'approval_rate' => ['approval_rate', 'metrics.approval_rate']] as $metric => $paths) {
+                $value = rtrim(feed_text(feed_value($row, $metric, $mapping, $paths)), '%');
+                $performance[$metric] = is_numeric($value) && (float) $value > 0 ? (float) $value : 0;
+            }
+            $normalized[] = compact('id', 'name', 'country', 'link', 'image', 'price', 'currency', 'description', 'language', 'performance');
         }
     }
-    if ($rows && !$normalized) {
+    if ($rows && !$valid_market && !$scanning) {
         return new \WP_Error('feed_fields', 'No usable offer IDs, names and two-letter country codes were found. Check the JSON field map and offer availability.');
     }
     return $normalized;
