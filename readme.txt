@@ -1,7 +1,7 @@
 === UnlockDesign AdCombo Auto Affiliate ===
 Requires at least: 6.2
 Requires PHP: 7.4
-Stable tag: 1.1.0
+Stable tag: 1.2.0
 License: GPL-2.0-or-later
 
 == Installation ==
@@ -27,7 +27,7 @@ The plugin ranks offers by positive sales totals, conversion rates and approval 
 
 Country language overrides change the language for listed countries. Other eligible countries remain available. Enter one pair per line, such as MX=Spanish. The default language comes from the feed or built-in country defaults, with English used when no country default is available. A feed should provide country-specific rows or use country-specific overrides when prices or tracking links differ by country.
 
-Prices are taken from the offers feed. Images are fetched into the media library when an eligible image URL is provided. Generated posts of the same offer ID and country are skipped while the original post still exists, including in Trash.
+Prices come from the offers feed. Each new post requires 3,500 words of article copy, three distinct product images and a reachable affiliate tracking URL. The first product photo is also the featured image. Each photo gets a descriptive media filename, title, alt text and caption. Use Product image overrides for approved campaign images absent from the feed. Keep URL Shortener enabled in SEO Campaign Hub to create the CTA short link. Generated posts of the same offer ID and country are skipped while the original post still exists, including in Trash.
 
 == API keys and data ==
 

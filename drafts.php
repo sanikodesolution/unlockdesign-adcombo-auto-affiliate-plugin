@@ -63,6 +63,30 @@ function record(string $level, string $message, int $post_id = 0): void {
     update_option(HISTORY, array_slice($history, 0, 100), false);
 }
 
+const MIN_ARTICLE_WORDS = 3500;
+const REQUIRED_IMAGES = 3;
+
+function article_word_count(array $copy): int {
+    $text = $copy['intro'];
+    foreach ($copy['sections'] as $section) {
+        $text .= ' ' . $section['heading'] . ' ' . $section['body'];
+    }
+    $text = html_entity_decode(wp_strip_all_tags($text), ENT_QUOTES | ENT_HTML5, 'UTF-8');
+    if (class_exists('\IntlBreakIterator')) {
+        $iterator = \IntlBreakIterator::createWordInstance();
+        if ($iterator && $iterator->setText($text)) {
+            $count = 0;
+            foreach ($iterator as $boundary) {
+                if ($iterator->getRuleStatus() >= \IntlBreakIterator::WORD_NUMBER) {
+                    $count++;
+                }
+            }
+            return $count;
+        }
+    }
+    return (int) preg_match_all("/[\p{L}\p{N}][\p{L}\p{N}\p{M}]*(?:[’'-][\p{L}\p{N}][\p{L}\p{N}\p{M}]*)*/u", $text);
+}
+
 function draft_copy(array $config, array $offer, string $language) {
     $reference = wp_json_encode([
         'product' => substr($offer['name'], 0, 300),
@@ -70,42 +94,61 @@ function draft_copy(array $config, array $offer, string $language) {
         'market_code' => $offer['country'],
         'language' => $language,
     ], JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
-    $prompt = 'Write a concise SEO affiliate article for the given language and market. Keep the exact product name. '
-        . 'Use these keys: title, seo_title, seo_description, keyword, intro, price_label, cta, disclosure, sections. '
-        . 'Use plain text throughout. Sections must be an array of 2 to 4 objects with heading and body. '
+    $prompt = 'Write an original SEO affiliate buying guide in the given language for the given market. '
+        . 'The introduction and sections together must contain at least 3,500 words. Aim for 3,800 to 4,100 actual words. '
+        . 'Keep the exact product name. Use JSON keys title, seo_title, seo_description, keyword, intro, price_label, cta, disclosure, images, sections. '
+        . 'Write 10 to 14 distinct sections with a heading and body. Separate short paragraphs in each body with blank lines. Use plain text. '
+        . 'images must contain exactly three objects with keys alt and caption. Keep them short and localized. Identify the product and market and do not guess what appears in the photos. '
         . 'Make cta a localized label to view the offer, price_label a localized price label, and disclosure a clear statement that we may earn a commission. '
-        . 'Avoid medical claims and keep buyer advice generic if the offer provides few facts. Data: ' . $reference;
+        . 'Cover distinct buyer decisions using concrete questions and actionable checks. Avoid filler, repeated advice, invented facts, and medical claims. Data: ' . $reference;
     $primary = $config['primary'];
     $fallback = $primary === 'openai' ? 'gemini' : 'openai';
     foreach ([$primary, $fallback] as $provider) {
-        $data = ai_request($provider, $config, $prompt);
+        $data = ai_request($provider, $config, $prompt, true);
         if (!is_wp_error($data)) {
             $copy = [];
             foreach (['title', 'seo_title', 'seo_description', 'keyword', 'intro', 'price_label', 'cta', 'disclosure'] as $field) {
                 $copy[$field] = feed_text($data[$field] ?? null);
             }
             $copy['sections'] = [];
-            foreach (is_array($data['sections'] ?? null) ? array_slice($data['sections'], 0, 4) : [] as $section) {
+            foreach (is_array($data['sections'] ?? null) ? array_slice($data['sections'], 0, 14) : [] as $section) {
+                if (!is_array($section)) {
+                    continue;
+                }
                 $heading = feed_text($section['heading'] ?? null);
-                $body = feed_text($section['body'] ?? null);
+                $body = is_string($section['body'] ?? null) ? sanitize_textarea_field($section['body']) : '';
                 if ($heading !== '' && $body !== '') {
                     $copy['sections'][] = compact('heading', 'body');
                 }
             }
-            if (!in_array('', $copy, true) && count($copy['sections']) >= 2) {
-                $copy['provider'] = $provider;
-                return $copy;
+            $copy['images'] = [];
+            foreach (is_array($data['images'] ?? null) ? $data['images'] : [] as $image) {
+                $alt = feed_text($image['alt'] ?? null);
+                $caption = feed_text($image['caption'] ?? null);
+                if ($alt !== '' && $caption !== '') {
+                    $copy['images'][] = compact('alt', 'caption');
+                }
             }
-            $data = new \WP_Error('ai_fields', 'Generated copy was missing required fields.');
+            if (!in_array('', $copy, true) && count($copy['sections']) >= 2 && count($copy['images']) === REQUIRED_IMAGES) {
+                $words = article_word_count($copy);
+                if ($words >= MIN_ARTICLE_WORDS) {
+                    $copy['provider'] = $provider;
+                    $copy['words'] = $words;
+                    return $copy;
+                }
+                $data = new \WP_Error('ai_words', sprintf('Generated article has %d words. Minimum is %d.', $words, MIN_ARTICLE_WORDS));
+            } else {
+                $data = new \WP_Error('ai_fields', 'Generated copy was missing required fields.');
+            }
         }
         record('error', ucfirst($provider) . ': ' . $data->get_error_message());
     }
-    return new \WP_Error('ai_unavailable', 'Neither AI provider generated usable copy. See the log for details.');
+    return new \WP_Error('ai_unavailable', 'Neither AI provider generated a complete article. See the log for details.');
 }
 
-function feature_image(int $post_id, string $url, string $name): void {
+function download_offer_image(string $url) {
     if ($url === '') {
-        return;
+        return new \WP_Error('image', 'The offer has no image URL.');
     }
     require_once ABSPATH . 'wp-admin/includes/file.php';
     require_once ABSPATH . 'wp-admin/includes/media.php';
@@ -113,56 +156,124 @@ function feature_image(int $post_id, string $url, string $name): void {
     $max_size = 5 * MB_IN_BYTES;
     $temp = wp_tempnam('udaca-image');
     if (!$temp) {
-        record('warning', 'Could not allocate temporary storage for the featured image.', $post_id);
-        return;
+        return new \WP_Error('image', 'Could not allocate temporary image storage.');
     }
-    try {
-        $result = wp_safe_remote_get($url, ['timeout' => 12, 'limit_response_size' => $max_size + 1, 'stream' => true, 'filename' => $temp]);
+    $result = wp_safe_remote_get($url, ['timeout' => 12, 'limit_response_size' => $max_size + 1, 'stream' => true, 'filename' => $temp]);
+    if (!is_wp_error($result) && wp_remote_retrieve_response_code($result) === 200 && filesize($temp) <= $max_size) {
         $type = wp_get_image_mime($temp);
         $suffix = ['image/jpeg' => 'jpg', 'image/png' => 'png', 'image/webp' => 'webp', 'image/gif' => 'gif', 'image/avif' => 'avif'][$type] ?? '';
         $size = wp_getimagesize($temp);
-        if (is_wp_error($result) || wp_remote_retrieve_response_code($result) !== 200 || !$suffix || !$size
-            || $size[0] * $size[1] > 25000000 || filesize($temp) > $max_size) {
-            record('warning', 'Featured image could not be downloaded or was outside the supported image formats or size limits.', $post_id);
-            return;
-        }
-        $attachment = media_handle_sideload(['name' => (sanitize_title($name) ?: 'offer') . '.' . $suffix, 'tmp_name' => $temp], $post_id, $name);
-        if (is_wp_error($attachment) || !set_post_thumbnail($post_id, $attachment)) {
-            record('warning', 'WordPress could not attach the featured image.', $post_id);
-            return;
-        }
-        update_post_meta($attachment, '_wp_attachment_image_alt', $name);
-    } finally {
-        if (file_exists($temp)) {
-            wp_delete_file($temp);
+        if ($suffix && $size && $size[0] * $size[1] <= 25000000 && wp_image_editor_supports(['mime_type' => $type])) {
+            return compact('temp', 'suffix');
         }
     }
+    wp_delete_file($temp);
+    return new \WP_Error('image', 'The offer image could not be downloaded or is outside the supported file formats or size limits.');
 }
 
-function save_draft(array $offer, string $language, array $copy, int $author) {
+function attach_offer_image(array $image, array $offer, array $metadata, int $number) {
+    $slug = sanitize_title($offer['name'] . '-' . $offer['country']) . '-' . $number;
+    $attachment = media_handle_sideload(
+        ['name' => $slug . '.' . $image['suffix'], 'tmp_name' => $image['temp']],
+        0,
+        null,
+        wp_slash(['post_title' => $metadata['alt'], 'post_excerpt' => $metadata['caption']])
+    );
+    if (is_wp_error($attachment)) {
+        return $attachment;
+    }
+    update_post_meta($attachment, '_wp_attachment_image_alt', wp_slash($metadata['alt']));
+    return $attachment;
+}
+
+function check_tracking_url(string $link) {
+    $response = wp_safe_remote_get($link, ['timeout' => 10, 'redirection' => 5, 'limit_response_size' => 32 * KB_IN_BYTES]);
+    $status = wp_remote_retrieve_response_code($response);
+    $body = wp_remote_retrieve_body($response);
+    if (is_wp_error($response) || $status < 200 || $status >= 300 || $body === ''
+        || preg_match('/wrong params|invalid (?:offer|campaign)|offer (?:not found|unavailable)|campaign (?:not found|disabled)/i', $body)) {
+        return new \WP_Error('tracking', 'The tracking URL did not return a usable landing page.');
+    }
+    return true;
+}
+
+function offer_short_url($shortener, array $offer, int $author) {
+    $identity = hash('sha256', $offer['id'] . "\n" . $offer['country'] . "\n" . $offer['link']);
+    $slug = sprintf('ac-%s-%s', strtolower($offer['country']), substr($identity, 0, 12));
+    $shortener->shorten_url($offer['link'], $slug, [
+        'title' => $offer['name'] . ' (' . $offer['country'] . ')',
+        'redirect_type' => '302',
+        'created_by' => $author,
+    ]);
+    $entry = $shortener->get_link_by_slug($slug);
+    $expected_url = home_url('/' . get_option('seo_campaign_hub_shortener_prefix', 'go') . '/' . $slug);
+    if (!$entry || empty($entry->is_active) || !empty($entry->expires_at) || $entry->destination_url !== $offer['link']
+        || $entry->short_url !== $expected_url || $expected_url === $offer['link']) {
+        return new \WP_Error('short_link', 'SEO Campaign Hub could not provide an active same-site affiliate short link.');
+    }
+    return $expected_url;
+}
+
+function save_draft(array $offer, string $language, array $copy, int $author, array $attachments, string $short_url) {
+    $figures = [];
+    foreach ($attachments as $index => $attachment) {
+        $image = wp_get_attachment_image($attachment, 'large', false, ['class' => 'wp-image-' . $attachment]);
+        if (!$image) {
+            return new \WP_Error('image', 'WordPress could not render an offer image.');
+        }
+        $figures[] = '<figure class="wp-block-image">' . $image . '<figcaption>' . esc_html($copy['images'][$index]['caption']) . '</figcaption></figure>' . "\n";
+    }
+
     $html = '<p><small>' . esc_html($copy['disclosure']) . '</small></p>' . "\n";
     $html .= '<p>' . esc_html($copy['intro']) . '</p>' . "\n";
-    foreach ($copy['sections'] as $section) {
-        $html .= '<h2>' . esc_html($section['heading']) . '</h2>' . "\n" . '<p>' . esc_html($section['body']) . '</p>' . "\n";
+    $section_count = count($copy['sections']);
+    foreach ($copy['sections'] as $index => $section) {
+        if ($figures && $index === (int) floor((REQUIRED_IMAGES - count($figures)) * $section_count / REQUIRED_IMAGES)) {
+            $html .= array_shift($figures);
+        }
+        $html .= '<h2>' . esc_html($section['heading']) . '</h2>' . "\n";
+        foreach (preg_split('/\R\s*\R/u', $section['body'], -1, PREG_SPLIT_NO_EMPTY) as $paragraph) {
+            $html .= '<p>' . esc_html($paragraph) . '</p>' . "\n";
+        }
     }
+    $html .= implode('', $figures);
     if ($offer['price'] !== '') {
         $html .= '<p><strong>' . esc_html($copy['price_label']) . '</strong> ' . esc_html(trim($offer['price'] . ' ' . $offer['currency'])) . '</p>' . "\n";
     }
     $html .= '<!-- wp:buttons --><div class="wp-block-buttons"><!-- wp:button --><div class="wp-block-button">'
-        . '<a class="wp-block-button__link wp-element-button" href="' . esc_url($offer['link']) . '" rel="sponsored nofollow noopener" target="_blank">'
+        . '<a class="wp-block-button__link wp-element-button" href="' . esc_url($short_url) . '" rel="sponsored nofollow noopener" target="_blank">'
         . esc_html($copy['cta']) . '</a></div><!-- /wp:button --></div><!-- /wp:buttons -->';
-    return wp_insert_post(wp_slash([
+    $post = wp_insert_post(wp_slash([
         'post_title' => $copy['title'], 'post_excerpt' => $copy['seo_description'], 'post_content' => $html,
         'post_type' => 'post', 'post_status' => 'draft', 'post_author' => $author,
         'meta_input' => [
             '_udaca_offer_key' => hash('sha256', $offer['id'] . '|' . $offer['country']),
             '_udaca_offer_id' => $offer['id'], '_udaca_country' => $offer['country'], '_udaca_language' => $language,
             '_udaca_price' => $offer['price'], '_udaca_currency' => $offer['currency'], '_udaca_tracking_url' => $offer['link'],
-            '_udaca_provider' => $copy['provider'],
+            '_udaca_short_url' => $short_url, '_udaca_word_count' => $copy['words'], '_udaca_provider' => $copy['provider'],
             'rank_math_title' => $copy['seo_title'], 'rank_math_description' => $copy['seo_description'],
             'rank_math_focus_keyword' => $copy['keyword'],
         ],
     ]), true);
+    if (is_wp_error($post) || !$post) {
+        return new \WP_Error('save', 'WordPress could not save the draft.');
+    }
+    $saved_content = (string) get_post_field('post_content', $post, 'raw');
+    foreach ($attachments as $index => $attachment) {
+        $parent = wp_update_post(['ID' => $attachment, 'post_parent' => $post], true);
+        if (is_wp_error($parent) || !$parent
+            || get_post_meta($attachment, '_wp_attachment_image_alt', true) !== $copy['images'][$index]['alt']
+            || strpos($saved_content, 'wp-image-' . $attachment . '"') === false) {
+            wp_delete_post($post, true);
+            return new \WP_Error('save', 'WordPress did not retain all three SEO images in the saved post.');
+        }
+    }
+    if (!set_post_thumbnail($post, $attachments[0]) || (int) get_post_thumbnail_id($post) !== $attachments[0]
+        || strpos($saved_content, esc_url($short_url)) === false) {
+        wp_delete_post($post, true);
+        return new \WP_Error('save', 'WordPress did not retain the featured image and affiliate short link in the saved post.');
+    }
+    return $post;
 }
 
 function matching_posts(string $key, string $value, int $limit): array {
@@ -181,13 +292,22 @@ function generate(array $config, string $offer_id, string $country, string $mode
     }
     try {
         $result = generate_locked($config, $offer_id, $country, $mode);
-        if (is_wp_error($result) && !in_array($result->get_error_code(), ['daily_limit', 'catalog_pending'], true)) {
+        if (is_wp_error($result) && !in_array($result->get_error_code(), ['daily_limit', 'catalog_pending', 'offer_skipped'], true)) {
             record('error', ucfirst($mode) . ': ' . $result->get_error_message());
         }
         return $result;
     } finally {
         $wpdb->get_var($wpdb->prepare('SELECT RELEASE_LOCK(%s)', $lock));
     }
+}
+
+function skip_offer(array $offer, \WP_Error $error, string $mode, string $retry_key): \WP_Error {
+    if ($mode === 'manual') {
+        return $error;
+    }
+    record('warning', sprintf('Skipped offer %s (%s): %s', $offer['id'], $offer['country'], $error->get_error_message()));
+    set_transient($retry_key, 1, HOUR_IN_SECONDS);
+    return new \WP_Error('offer_skipped', $error->get_error_message());
 }
 
 function generate_locked(array $config, string $offer_id, string $country, string $mode) {
@@ -207,6 +327,10 @@ function generate_locked(array $config, string $offer_id, string $country, strin
     if ($country === 'BD') {
         return new \WP_Error('excluded_country', 'Bangladesh offers are excluded. Choose another country.');
     }
+    if (!class_exists('\SEO_Campaign_Hub\Services\ShortenerService') || !get_option('seo_campaign_hub_enable_shortener', true)) {
+        return new \WP_Error('shortener_disabled', 'Activate the URL Shortener in SEO Campaign Hub first.');
+    }
+    $shortener = new \SEO_Campaign_Hub\Services\ShortenerService();
     $offers = offers($config, $mode === 'scheduled');
     if (is_wp_error($offers)) {
         return $offers;
@@ -220,15 +344,65 @@ function generate_locked(array $config, string $offer_id, string $country, strin
         if ($offer['link'] === '' || $language === '' || matching_posts('_udaca_offer_key', hash('sha256', $offer['id'] . '|' . $offer['country']), 1)) {
             continue;
         }
-        $copy = draft_copy($config, $offer, $language);
-        if (is_wp_error($copy)) {
-            return $copy;
+        $retry_key = 'udaca_offer_' . md5($offer['id'] . '|' . $offer['country'] . '|' . implode('|', $offer['images']) . '|' . $offer['link']);
+        if ($mode === 'scheduled' && (count($offer['images']) < REQUIRED_IMAGES || get_transient($retry_key))) {
+            continue;
         }
-        $post = save_draft($offer, $language, $copy, $author);
-        if (is_wp_error($post) || !$post) {
-            return new \WP_Error('save', 'WordPress could not save the draft.');
+        $images = [];
+        $attachments = [];
+        $complete = false;
+        try {
+            foreach ($offer['images'] as $url) {
+                $image = download_offer_image($url);
+                if (is_wp_error($image)) {
+                    continue;
+                }
+                $fingerprint = hash_file('sha256', $image['temp']);
+                if (!$fingerprint || isset($images[$fingerprint])) {
+                    wp_delete_file($image['temp']);
+                    continue;
+                }
+                $images[$fingerprint] = $image;
+                if (count($images) === REQUIRED_IMAGES) {
+                    break;
+                }
+            }
+            if (count($images) !== REQUIRED_IMAGES) {
+                return skip_offer($offer, new \WP_Error('image', 'The offer needs three distinct, downloadable product images.'), $mode, $retry_key);
+            }
+            $tracking = check_tracking_url($offer['link']);
+            if (is_wp_error($tracking)) {
+                return skip_offer($offer, $tracking, $mode, $retry_key);
+            }
+            $copy = draft_copy($config, $offer, $language);
+            if (is_wp_error($copy)) {
+                return skip_offer($offer, $copy, $mode, $retry_key);
+            }
+            foreach (array_values($images) as $index => $image) {
+                $attachment = attach_offer_image($image, $offer, $copy['images'][$index], $index + 1);
+                if (is_wp_error($attachment)) {
+                    return $attachment;
+                }
+                $attachments[] = $attachment;
+            }
+            $short_url = offer_short_url($shortener, $offer, $author);
+            $post = is_wp_error($short_url) ? $short_url : save_draft($offer, $language, $copy, $author, $attachments, $short_url);
+            if (is_wp_error($post)) {
+                return $post;
+            }
+            $complete = true;
+        } finally {
+            foreach ($images as $image) {
+                if (file_exists($image['temp'])) {
+                    wp_delete_file($image['temp']);
+                }
+            }
+            if (!$complete) {
+                foreach ($attachments as $attachment) {
+                    wp_delete_attachment($attachment, true);
+                }
+            }
         }
-        feature_image($post, $offer['image'], $offer['name']);
         if ($mode === 'scheduled') {
             update_post_meta($post, '_udaca_scheduled_day', $day);
             $published = wp_update_post(['ID' => $post, 'post_status' => 'publish'], true);
@@ -243,5 +417,5 @@ function generate_locked(array $config, string $offer_id, string $country, strin
         record('created', sprintf('%s offer %s (%s) using %s.', $event, $offer['id'], $offer['country'], ucfirst($copy['provider'])), $post);
         return $post;
     }
-    return new \WP_Error('no_offer', 'No new eligible offer was found. Check the offer ID, country and tracking links. Existing drafts and trashed posts are skipped.');
+    return new \WP_Error('no_offer', 'No new eligible offer was found. Check the offer ID, country, three product images and tracking link. Existing drafts and trashed posts are skipped.');
 }

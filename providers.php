@@ -98,7 +98,7 @@ function offers(array $config, bool $scan_catalog = false) {
 }
 
 function catalog_offers(array $config, string $url, array $headers, string $key) {
-    $signature = hash('sha256', serialize([$url, $headers, $config['paths'], $config['links']]));
+    $signature = hash('sha256', serialize([$url, $headers, $config['paths'], $config['links'], $config['image_overrides'] ?? '', 2]));
     $scan = get_transient('udaca_catalog');
     if (!is_array($scan) || $scan['signature'] !== $signature) {
         $scan = ['signature' => $signature, 'page' => 1, 'count' => 0, 'offers' => [], 'complete' => false];
@@ -161,6 +161,7 @@ function normalize_offers(array $config, array $data, string $key, bool $scannin
             $links[$id] = $link;
         }
     }
+    $image_overrides = offer_image_overrides($config['image_overrides'] ?? '');
     $normalized = [];
     $valid_market = false;
     foreach ($rows as $row) {
@@ -194,7 +195,18 @@ function normalize_offers(array $config, array $data, string $key, bool $scannin
                 continue;
             }
             $link = http_url($links[$id . ':' . $country] ?? $links[$id] ?? feed_value($row, 'tracking_url', $mapping, ['tracking_url', 'tracking_link', 'affiliate_url', 'affiliate_link', 'tracking.url']));
-            $image = http_url(feed_value($row, 'image', $mapping, ['image_url', 'image.url', 'image', 'preview_image', 'product.image_url']));
+            $images = array_merge($image_overrides[$id . ':' . $country] ?? [], $image_overrides[$id] ?? []);
+            $image_paths = ['image_url', 'image', 'preview_image', 'product.image_url', 'product.image', 'images', 'product.images', 'gallery'];
+            foreach (isset($mapping['image']) ? [$mapping['image']] : $image_paths as $image_path) {
+                $value = at_path($row, $image_path);
+                $items = is_array($value) && is_list_array($value) ? $value : [$value];
+                foreach ($items as $item) {
+                    $url = http_url(is_array($item) ? ($item['url'] ?? $item['src'] ?? null) : $item);
+                    if ($url !== '' && !in_array($url, $images, true)) {
+                        $images[] = $url;
+                    }
+                }
+            }
             $price = feed_text(feed_value($row, 'price', $mapping, ["total_price.$country.0.price_raw", 'total_price.default.0.price_raw', 'retail_price', 'sale_price', 'product_price', 'price.amount', 'price.value', 'price']));
             $currency = strtoupper(feed_text(feed_value($row, 'currency', $mapping, ["total_price.$country.0.currency", 'total_price.default.0.currency', 'price.currency', 'currency', 'currency_code'])));
             $description = feed_text(feed_value($row, 'description', $mapping, ['description', 'product.description', 'short_description']));
@@ -202,15 +214,19 @@ function normalize_offers(array $config, array $data, string $key, bool $scannin
             if ($key !== '' && strpos(rawurldecode($link), $key) !== false) {
                 $link = '';
             }
-            if ($key !== '' && strpos(rawurldecode($image), $key) !== false) {
-                $image = '';
+            if ($key !== '') {
+                $images = array_values(array_filter($images, static function (string $url) use ($key): bool {
+                    return strpos(rawurldecode($url), $key) === false;
+                }));
             }
+            $images = array_slice($images, 0, 6);
+            $image = $images[0] ?? '';
             $performance = [];
             foreach (['sales' => ['sales', 'approved_sales', 'metrics.sales'], 'conversion_rate' => ['conversion_rate', 'metrics.conversion_rate'], 'approval_rate' => ['approval_rate', 'metrics.approval_rate']] as $metric => $paths) {
                 $value = rtrim(feed_text(feed_value($row, $metric, $mapping, $paths)), '%');
                 $performance[$metric] = is_numeric($value) && (float) $value > 0 ? (float) $value : 0;
             }
-            $normalized[] = compact('id', 'name', 'country', 'link', 'image', 'price', 'currency', 'description', 'language', 'performance');
+            $normalized[] = compact('id', 'name', 'country', 'link', 'image', 'images', 'price', 'currency', 'description', 'language', 'performance');
         }
     }
     if ($rows && !$valid_market && !$scanning) {
@@ -219,7 +235,7 @@ function normalize_offers(array $config, array $data, string $key, bool $scannin
     return $normalized;
 }
 
-function ai_request(string $provider, array $config, string $prompt) {
+function ai_request(string $provider, array $config, string $prompt, bool $long_article = false) {
     $key = secret($config, $provider . '_key');
     $label = $provider === 'openai' ? 'OpenAI' : 'Gemini';
     if ($key === '') {
@@ -234,7 +250,7 @@ function ai_request(string $provider, array $config, string $prompt) {
             'model' => $config['openai_model'],
             'messages' => [['role' => 'system', 'content' => $system], ['role' => 'user', 'content' => $prompt]],
             'response_format' => ['type' => 'json_object'],
-            'max_completion_tokens' => 4000,
+            'max_completion_tokens' => $long_article ? 15000 : 4000,
         ];
     } else {
         $url = 'https://generativelanguage.googleapis.com/v1beta/models/' . rawurlencode($config['gemini_model']) . ':generateContent';
@@ -242,10 +258,10 @@ function ai_request(string $provider, array $config, string $prompt) {
         $body = [
             'systemInstruction' => ['parts' => [['text' => $system]]],
             'contents' => [['parts' => [['text' => $prompt]]]],
-            'generationConfig' => ['responseMimeType' => 'application/json', 'maxOutputTokens' => 4096],
+            'generationConfig' => ['responseMimeType' => 'application/json', 'maxOutputTokens' => $long_article ? 15000 : 4096],
         ];
     }
-    $answer = request_json($label, $url, ['method' => 'POST', 'headers' => $headers, 'body' => wp_json_encode($body)]);
+    $answer = request_json($label, $url, ['method' => 'POST', 'headers' => $headers, 'body' => wp_json_encode($body), 'timeout' => $long_article ? 100 : 22]);
     if (is_wp_error($answer)) {
         return $answer;
     }

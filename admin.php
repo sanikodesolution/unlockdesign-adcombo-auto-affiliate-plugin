@@ -20,6 +20,19 @@ function parse_countries(string $value): array {
     return $countries;
 }
 
+function offer_image_overrides(string $value): array {
+    $images = [];
+    foreach (preg_split('/\R/', $value, -1, PREG_SPLIT_NO_EMPTY) as $line) {
+        [$id, $url] = array_pad(array_map('trim', explode('=', $line, 2)), 2, '');
+        $url = http_url($url);
+        if (!preg_match('/^[A-Za-z0-9_.-]+(?::[A-Z]{2})?$/D', $id) || $url === '') {
+            continue;
+        }
+        $images[$id][] = $url;
+    }
+    return $images;
+}
+
 function clean_settings(array $input, array $config) {
     foreach (['adcombo_key', 'openai_key', 'gemini_key'] as $field) {
         if (defined('UDACA_' . strtoupper($field))) {
@@ -76,6 +89,11 @@ function clean_settings(array $input, array $config) {
     $config['links'] = '';
     foreach ($links as $id => $url) {
         $config['links'] .= $id . '=' . $url . "\n";
+    }
+    $config['image_overrides'] = trim((string) ($input['image_overrides'] ?? ''));
+    $image_lines = preg_split('/\R/', $config['image_overrides'], -1, PREG_SPLIT_NO_EMPTY);
+    if (count($image_lines) !== array_sum(array_map('count', offer_image_overrides($config['image_overrides'])))) {
+        return new \WP_Error('settings', 'Enter each image URL as OFFER_ID=URL or OFFER_ID:CC=URL.');
     }
     $config['paths'] = trim((string) ($input['paths'] ?? ''));
     if ($config['paths'] !== '') {
@@ -215,6 +233,7 @@ function screen(): void {
     field('gemini_model', 'Gemini model', $config);
     field('countries', 'Country language overrides', $config, 'Optional. One override per line, such as MX=Spanish. All eligible countries remain available except Bangladesh.', 'textarea');
     field('links', 'Tracking link overrides', $config, 'One per line. Use OFFER_ID=URL or OFFER_ID:CC=URL for a country-specific campaign link.', 'textarea');
+    field('image_overrides', 'Product image overrides', $config, 'Optional. Enter one approved image URL per line using OFFER_ID=URL or OFFER_ID:CC=URL. Repeat the offer ID for each image.', 'textarea');
     field('paths', 'Offer JSON field map', $config, 'Optional. Example {"list":"data.results","name":"product.title","country":"geo.code"}. See readme.txt for supported keys.', 'textarea');
     field('start', 'Start checking for offers after', $config, 'Site time zone: ' . wp_timezone_string() . '. The catalog is scanned in batches, then up to three posts are published per site day.', 'time');
     echo '<tr><th scope="row"><label for="udaca-author">Scheduled post author</label></th><td>';
