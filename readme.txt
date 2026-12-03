@@ -1,7 +1,7 @@
 === UnlockDesign AdCombo Auto Affiliate ===
 Requires at least: 6.2
 Requires PHP: 7.4
-Stable tag: 1.2.2
+Stable tag: 1.2.3
 License: GPL-2.0-or-later
 
 == Installation ==
@@ -32,3 +32,5 @@ Prices come from the offers feed. Each new post requires 3,500 words of article 
 == API keys and data ==
 
 Settings and the latest 100 generation and error entries are stored on the WordPress site. API keys entered in Settings are stored in the database and are not rendered back into the page. For server-side configuration, define `UDACA_ADCOMBO_KEY`, `UDACA_OPENAI_KEY` and `UDACA_GEMINI_KEY` in wp-config.php. A defined constant takes precedence over the corresponding stored key. The active AI provider receives the product name, offer description, market and language to write the draft.
+
+To update existing affiliate buttons, select posts in Posts and apply the Update AdCombo affiliate buttons bulk action. The action checks the original sponsored CTA, tracking destination and product image. It skips Totalok and posts it cannot safely update. Use the AdCombo Affiliate posting history to see why a post was skipped.

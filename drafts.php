@@ -223,6 +223,13 @@ function offer_button_color(int $attachment): ?array {
     if (!empty($thumbnail['file'])) {
         $file = dirname($file) . '/' . wp_basename($thumbnail['file']);
     }
+    return offer_image_color($file);
+}
+
+function offer_image_color(string $file): ?array {
+    if (!function_exists('imagecreatefromstring')) {
+        return null;
+    }
     $size = wp_getimagesize($file);
     if (!$size || $size[0] * $size[1] > 2500000) {
         return null;

@@ -2,7 +2,7 @@
 /**
  * Plugin Name: UnlockDesign AdCombo Auto Affiliate
  * Description: Find international AdCombo offers and publish localized affiliate articles with OpenAI and Gemini.
- * Version: 1.2.2
+ * Version: 1.2.3
  * Author: UnlockDesign
  * Requires at least: 6.2
  * Requires PHP: 7.4
@@ -16,6 +16,7 @@ defined('ABSPATH') || exit;
 require_once __DIR__ . '/providers.php';
 require_once __DIR__ . '/drafts.php';
 require_once __DIR__ . '/admin.php';
+require_once __DIR__ . '/existing-posts.php';
 
 const SETTINGS = 'udaca_settings';
 const EVENT = 'udaca_generate_draft';
