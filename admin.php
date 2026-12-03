@@ -128,7 +128,13 @@ function test_service(string $service, array $config): array {
         $ready = count(array_filter($result, static function (array $offer) use ($countries): bool {
             return $offer['link'] !== '' && country_language($offer, $countries) !== '';
         }));
-        return [$ready ? 'success' : 'warning', sprintf('This page returned %d non-Bangladesh offer-country entries. %d have an affiliate tracking link.', count($result), $ready), 0];
+        $has_images = count(array_filter($result, static function (array $offer): bool {
+            return $offer['link'] !== '' && count($offer['images']) >= REQUIRED_IMAGES;
+        }));
+        return [$has_images ? 'success' : 'warning', sprintf(
+            'This page returned %d non-Bangladesh offer-country entries. %d have a tracking URL and %d have both a tracking URL and at least three distinct image URLs. Generate a draft to check those URLs.',
+            count($result), $ready, $has_images
+        ), 0];
     }
     $result = ai_request($service, $config, 'Return exactly this JSON object: {"connected":true}');
     if (is_wp_error($result)) {

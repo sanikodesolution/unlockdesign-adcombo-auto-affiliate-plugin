@@ -336,6 +336,8 @@ function generate_locked(array $config, string $offer_id, string $country, strin
         return $offers;
     }
     $countries = parse_countries($config['countries']);
+    $automatic_draft = $mode === 'manual' && $offer_id === '';
+    $rejected_offers = 0;
     foreach (rank_offers($offers) as $offer) {
         if (($offer_id !== '' && $offer['id'] !== $offer_id) || ($country !== '' && $offer['country'] !== $country)) {
             continue;
@@ -345,8 +347,20 @@ function generate_locked(array $config, string $offer_id, string $country, strin
             continue;
         }
         $retry_key = 'udaca_offer_' . md5($offer['id'] . '|' . $offer['country'] . '|' . implode('|', $offer['images']) . '|' . $offer['link']);
-        if ($mode === 'scheduled' && (count($offer['images']) < REQUIRED_IMAGES || get_transient($retry_key))) {
+        if (count($offer['images']) < REQUIRED_IMAGES) {
+            if ($mode === 'manual' && !$automatic_draft) {
+                return new \WP_Error('image', sprintf(
+                    'Offer %s (%s) has %d distinct image URLs. Add approved images in Product image overrides until it has at least three.',
+                    $offer['id'], $offer['country'], count($offer['images'])
+                ));
+            }
             continue;
+        }
+        if ($mode === 'scheduled' && get_transient($retry_key)) {
+            continue;
+        }
+        if ($automatic_draft && $rejected_offers >= 3) {
+            break;
         }
         $images = [];
         $attachments = [];
@@ -368,10 +382,24 @@ function generate_locked(array $config, string $offer_id, string $country, strin
                 }
             }
             if (count($images) !== REQUIRED_IMAGES) {
-                return skip_offer($offer, new \WP_Error('image', 'The offer needs three distinct, downloadable product images.'), $mode, $retry_key);
+                $problem = new \WP_Error('image', sprintf(
+                    'Offer %s (%s) has %d usable product images out of %d URLs tested. Three distinct, downloadable images are required.',
+                    $offer['id'], $offer['country'], count($images), count($offer['images'])
+                ));
+                if ($automatic_draft) {
+                    record('warning', $problem->get_error_message());
+                    $rejected_offers++;
+                    continue;
+                }
+                return skip_offer($offer, $problem, $mode, $retry_key);
             }
             $tracking = check_tracking_url($offer['link']);
             if (is_wp_error($tracking)) {
+                if ($automatic_draft) {
+                    record('warning', sprintf('Skipped offer %s (%s): %s', $offer['id'], $offer['country'], $tracking->get_error_message()));
+                    $rejected_offers++;
+                    continue;
+                }
                 return skip_offer($offer, $tracking, $mode, $retry_key);
             }
             $copy = draft_copy($config, $offer, $language);
@@ -416,6 +444,9 @@ function generate_locked(array $config, string $offer_id, string $country, strin
         $event = $mode === 'scheduled' ? 'Published' : 'Created draft for';
         record('created', sprintf('%s offer %s (%s) using %s.', $event, $offer['id'], $offer['country'], ucfirst($copy['provider'])), $post);
         return $post;
+    }
+    if ($automatic_draft && $rejected_offers > 0) {
+        return new \WP_Error('no_offer', 'The checked offers failed image or tracking checks. See the posting history for offer IDs and details.');
     }
     return new \WP_Error('no_offer', 'No new eligible offer was found. Check the offer ID, country, three product images and tracking link. Existing drafts and trashed posts are skipped.');
 }
