@@ -60,7 +60,8 @@ function clean_settings(array $input, array $config) {
     if ($config['auth'] === 'header' && in_array(strtolower($config['parameter']), ['host', 'content-length', 'transfer-encoding', 'connection'], true)) {
         return new \WP_Error('settings', 'Enter a valid API authentication header name.');
     }
-    foreach (['openai_model', 'gemini_model'] as $field) {
+    $config['gemini_image_model'] = sanitize_text_field($input['gemini_image_model'] ?? $config['gemini_image_model']);
+    foreach (['openai_model', 'gemini_model', 'gemini_image_model'] as $field) {
         if (!preg_match('/^[a-zA-Z0-9_.-]{1,100}$/D', $config[$field])) {
             return new \WP_Error('settings', 'Enter a valid model ID for each AI provider.');
         }
@@ -95,6 +96,13 @@ function clean_settings(array $input, array $config) {
     if (count($image_lines) !== array_sum(array_map('count', offer_image_overrides($config['image_overrides'])))) {
         return new \WP_Error('settings', 'Enter each image URL as OFFER_ID=URL or OFFER_ID:CC=URL.');
     }
+    $confirmed = confirmed_offer_markets(sanitize_textarea_field($input['confirmed_offers'] ?? ''));
+    foreach ($confirmed as $market) {
+        if (!preg_match('/^[A-Z0-9_.-]+:[A-Z]{2}$/D', $market)) {
+            return new \WP_Error('settings', 'Enter one confirmed OFFER_ID:CC per line, such as 12345:MX.');
+        }
+    }
+    $config['confirmed_offers'] = implode("\n", $confirmed);
     $config['paths'] = trim((string) ($input['paths'] ?? ''));
     if ($config['paths'] !== '') {
         $paths = json_decode($config['paths']);
@@ -102,7 +110,7 @@ function clean_settings(array $input, array $config) {
             return new \WP_Error('settings', 'Enter the field map as a JSON object.');
         }
         foreach ($paths as $key => $path) {
-            if (!in_array($key, ['list', 'id', 'name', 'country', 'tracking_url', 'image', 'price', 'currency', 'description', 'language', 'status', 'sales', 'conversion_rate', 'approval_rate'], true)
+            if (!in_array($key, ['list', 'id', 'name', 'country', 'tracking_url', 'image', 'price', 'currency', 'description', 'language', 'status', 'approval', 'offer_type', 'requires_approval', 'sales', 'conversion_rate', 'approval_rate'], true)
                 || !is_string($path) || !preg_match('/^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/D', $path)) {
                 return new \WP_Error('settings', 'The field map contains an unsupported key or invalid dot path.');
             }
@@ -124,16 +132,13 @@ function test_service(string $service, array $config): array {
         if (is_wp_error($result)) {
             return ['error', $result->get_error_message(), 0];
         }
-        $countries = parse_countries($config['countries']);
-        $ready = count(array_filter($result, static function (array $offer) use ($countries): bool {
-            return $offer['link'] !== '' && country_language($offer, $countries) !== '';
+        $review = save_approval_shortlist($result);
+        $ready = count(array_filter($result, static function (array $offer): bool {
+            return $offer['access'] === 'eligible' && $offer['link'] !== '';
         }));
-        $has_images = count(array_filter($result, static function (array $offer): bool {
-            return $offer['link'] !== '' && count($offer['images']) >= REQUIRED_IMAGES;
-        }));
-        return [$has_images ? 'success' : 'warning', sprintf(
-            'This page returned %d non-Bangladesh offer-country entries. %d have a tracking URL and %d have both a tracking URL and at least three distinct image URLs. Generate a draft to check those URLs.',
-            count($result), $ready, $has_images
+        return [$ready ? 'success' : 'warning', sprintf(
+            'Found %d international offer-market entries on this feed page. %d are confirmed with a tracking URL. %d candidates are listed below for approval review.',
+            count($result), $ready, $review
         ), 0];
     }
     $result = ai_request($service, $config, 'Return exactly this JSON object: {"connected":true}');
@@ -206,6 +211,29 @@ function select_field(string $key, string $label, string $value, array $options)
     echo '</select></td></tr>';
 }
 
+function approval_shortlist_screen(): void {
+    $snapshot = get_option(APPROVAL_SHORTLIST, []);
+    if (empty($snapshot['offers'])) {
+        echo '<h2>Offers to review for approval</h2><p>No candidates recorded yet. Run Test AdCombo or wait for the scheduled catalog check.</p>';
+        return;
+    }
+    echo '<h2>Offers to review for approval</h2>';
+    echo '<p>Ranked by the available sales, conversion and approval figures. Request access yourself in AdCombo. A dash means the feed supplied no positive figure.</p>';
+    echo '<table class="widefat striped"><thead><tr><th>Offer</th><th>Market</th><th>Access</th><th>Sales</th><th>Conversion</th><th>Approval</th></tr></thead><tbody>';
+    foreach ($snapshot['offers'] as $offer) {
+        $url = add_query_arg('id', $offer['id'], 'https://my.adcombo.com/offers/offer-details');
+        $status = $offer['access'] === 'approval' ? 'Request approval in AdCombo' : 'Verify access in AdCombo';
+        printf('<tr><td><a href="%s" target="_blank" rel="noopener">%s (#%s)</a></td><td>%s</td><td>%s</td>',
+            esc_url($url), esc_html($offer['name']), esc_html($offer['id']), esc_html($offer['country']), esc_html($status));
+        foreach (['sales', 'conversion_rate', 'approval_rate'] as $key) {
+            $metric = $offer['performance'][$key] ?? 0;
+            echo '<td>' . esc_html($metric > 0 ? (string) $metric : '—') . '</td>';
+        }
+        echo '</tr>';
+    }
+    echo '</tbody></table>';
+}
+
 function screen(): void {
     if (!current_user_can('manage_options')) {
         return;
@@ -237,14 +265,16 @@ function screen(): void {
     select_field('primary', 'Primary AI provider', $config['primary'], ['openai' => 'OpenAI', 'gemini' => 'Gemini']);
     field('openai_model', 'OpenAI model', $config);
     field('gemini_model', 'Gemini model', $config);
+    field('gemini_image_model', 'Gemini image model', $config, 'Image generation uses your Gemini key and may incur usage charges.');
+    field('confirmed_offers', 'AdCombo access confirmed by you', $config, 'Add one verified OFFER_ID:CC per line only after confirming access in AdCombo. Use this when the feed omits access status.', 'textarea');
     field('countries', 'Country language overrides', $config, 'Optional. One override per line, such as MX=Spanish. All eligible countries remain available except Bangladesh.', 'textarea');
     field('links', 'Tracking link overrides', $config, 'One per line. Use OFFER_ID=URL or OFFER_ID:CC=URL for a country-specific campaign link.', 'textarea');
     field('image_overrides', 'Product image overrides', $config, 'Optional. Enter one approved image URL per line using OFFER_ID=URL or OFFER_ID:CC=URL. Repeat the offer ID for each image.', 'textarea');
     field('paths', 'Offer JSON field map', $config, 'Optional. Example {"list":"data.results","name":"product.title","country":"geo.code"}. See readme.txt for supported keys.', 'textarea');
-    field('start', 'Start checking for offers after', $config, 'Site time zone: ' . wp_timezone_string() . '. The catalog is scanned in batches, then up to three posts are published per site day.', 'time');
+    field('start', 'Start checking for offers after', $config, 'Site time zone: ' . wp_timezone_string() . '. The catalog is scanned in batches. Up to three scheduled drafts are prepared per day. Rank Math must record a current score of at least 95 before automatic publishing.', 'time');
     echo '<tr><th scope="row"><label for="udaca-author">Scheduled post author</label></th><td>';
     wp_dropdown_users(['name' => 'author', 'id' => 'udaca-author', 'capability' => 'publish_posts', 'selected' => $config['author'] ?: get_current_user_id()]);
-    echo '</td></tr><tr><th scope="row">Daily automation</th><td><label><input type="checkbox" name="enabled" value="1"' . checked($config['enabled'], true, false) . '> Publish up to three international posts per day when eligible offers are available</label>';
+    echo '</td></tr><tr><th scope="row">Daily automation</th><td><label><input type="checkbox" name="enabled" value="1"' . checked($config['enabled'], true, false) . '> Prepare up to three international drafts per day and publish qualified drafts after Rank Math records 95+</label>';
     if ($next) {
         echo '<p class="description">Next WordPress check: ' . esc_html(wp_date('Y-m-d H:i', $next)) . '</p>';
     }
@@ -262,7 +292,9 @@ function screen(): void {
         . '<p><label>Offer ID <input type="text" name="offer_id"></label> <label>Country code <input type="text" name="country" size="4" maxlength="2"></label></p>'
         . '<p class="description">Leave both fields blank to use the next eligible offer.</p>';
     submit_button('Generate draft', 'secondary');
-    echo '</form><h2>Error log and posting history</h2><table class="widefat striped"><thead><tr><th>Time</th><th>Type</th><th>Details</th><th>Post</th></tr></thead><tbody>';
+    echo '</form>';
+    approval_shortlist_screen();
+    echo '<h2>Error log and posting history</h2><table class="widefat striped"><thead><tr><th>Time</th><th>Type</th><th>Details</th><th>Post</th></tr></thead><tbody>';
     foreach (get_option(HISTORY, []) as $entry) {
         $edit = $entry['post_id'] ? get_edit_post_link($entry['post_id'], 'raw') : '';
         echo '<tr><td>' . esc_html(wp_date('Y-m-d H:i:s', $entry['time'])) . '</td><td>' . esc_html(ucfirst($entry['level'])) . '</td><td>' . esc_html($entry['message']) . '</td><td>';

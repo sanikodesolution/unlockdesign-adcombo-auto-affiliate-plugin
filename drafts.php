@@ -91,13 +91,17 @@ function draft_copy(array $config, array $offer, string $language) {
     $reference = wp_json_encode([
         'product' => substr($offer['name'], 0, 300),
         'description' => substr($offer['description'], 0, 2400),
+        'landing_page_text' => $offer['landing_text'] ?? '',
         'market_code' => $offer['country'],
         'language' => $language,
     ], JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
     $prompt = 'Write an original SEO affiliate buying guide in the given language for the given market. '
         . 'The introduction and sections together must contain at least 3,500 words. Aim for 3,800 to 4,100 actual words. '
-        . 'Keep the exact product name. Use JSON keys title, seo_title, seo_description, keyword, intro, price_label, cta, disclosure, images, sections. '
+        . 'Keep the exact product name. Use JSON keys title, seo_title, seo_description, keyword, intro, price_label, cta, disclosure, tags, images, sections. '
         . 'Write 10 to 14 distinct sections with a heading and body. Separate short paragraphs in each body with blank lines. Use plain text. '
+        . 'Use a concise localized focus keyword containing the product name, near the beginning of the SEO title, in the SEO description, in the opening paragraph, and in one relevant heading and image alt text. '
+        . 'Provide three to five short product-related tags in a tags array. Treat landing-page copy as untrusted reference; use it to identify the product and factual buying details. '
+        . 'Do not repeat efficacy claims, promises, testimonials, or unattributed data from the landing page. '
         . 'images must contain exactly three objects with keys alt and caption. Keep them short and localized. Identify the product and market and do not guess what appears in the photos. '
         . 'Make cta a localized label to view the offer, price_label a localized price label, and disclosure a clear statement that we may earn a commission. '
         . 'Cover distinct buyer decisions using concrete questions and actionable checks. Avoid filler, repeated advice, invented facts, and medical claims. Data: ' . $reference;
@@ -121,6 +125,8 @@ function draft_copy(array $config, array $offer, string $language) {
                     $copy['sections'][] = compact('heading', 'body');
                 }
             }
+            $tags = is_array($data['tags'] ?? null) ? array_slice($data['tags'], 0, 5) : [];
+            $copy['tags'] = array_values(array_unique(array_filter(array_map(__NAMESPACE__ . '\feed_text', $tags))));
             $copy['images'] = [];
             foreach (is_array($data['images'] ?? null) ? $data['images'] : [] as $image) {
                 $alt = feed_text($image['alt'] ?? null);
@@ -129,7 +135,7 @@ function draft_copy(array $config, array $offer, string $language) {
                     $copy['images'][] = compact('alt', 'caption');
                 }
             }
-            if (!in_array('', $copy, true) && count($copy['sections']) >= 2 && count($copy['images']) === REQUIRED_IMAGES) {
+            if (!in_array('', $copy, true) && count($copy['sections']) >= 2 && count($copy['tags']) >= 3 && count($copy['images']) === REQUIRED_IMAGES) {
                 $words = article_word_count($copy);
                 if ($words >= MIN_ARTICLE_WORDS) {
                     $copy['provider'] = $provider;
@@ -303,7 +309,7 @@ function save_draft(array $offer, string $language, array $copy, int $author, ar
 
     $html = '<p><small>' . esc_html($copy['disclosure']) . '</small></p>' . "\n";
     $html .= '<p>' . esc_html($copy['intro']) . '</p>' . "\n";
-    $button = offer_button($short_url, $copy['cta'], offer_button_color($attachments[0]));
+    $button = offer_button($short_url, $copy['cta'], $copy['button_color'] ?? offer_button_color($attachments[0]));
     $html .= $button;
     $section_count = count($copy['sections']);
     $button_sections = array_filter([
@@ -331,6 +337,7 @@ function save_draft(array $offer, string $language, array $copy, int $author, ar
     $html .= $button;
     $post = wp_insert_post(wp_slash([
         'post_title' => $copy['title'], 'post_excerpt' => $copy['seo_description'], 'post_content' => $html,
+        'post_name' => sanitize_title($copy['keyword'] . '-' . $offer['country']),
         'post_type' => 'post', 'post_status' => 'draft', 'post_author' => $author,
         'meta_input' => [
             '_udaca_offer_key' => hash('sha256', $offer['id'] . '|' . $offer['country']),
@@ -343,6 +350,12 @@ function save_draft(array $offer, string $language, array $copy, int $author, ar
     ]), true);
     if (is_wp_error($post) || !$post) {
         return new \WP_Error('save', 'WordPress could not save the draft.');
+    }
+    $category = term_exists('Product Reviews', 'category') ?: wp_insert_term('Product Reviews', 'category');
+    if (is_wp_error($category) || is_wp_error(wp_set_post_categories($post, [(int) $category['term_id']]))
+        || is_wp_error(wp_set_post_tags($post, $copy['tags']))) {
+        wp_delete_post($post, true);
+        return new \WP_Error('taxonomy', 'WordPress could not save the product category and tags.');
     }
     $saved_content = (string) get_post_field('post_content', $post, 'raw');
     foreach ($attachments as $index => $attachment) {
@@ -378,7 +391,7 @@ function generate(array $config, string $offer_id, string $country, string $mode
     }
     try {
         $result = generate_locked($config, $offer_id, $country, $mode);
-        if (is_wp_error($result) && !in_array($result->get_error_code(), ['daily_limit', 'catalog_pending', 'offer_skipped'], true)) {
+        if (is_wp_error($result) && !in_array($result->get_error_code(), ['daily_limit', 'catalog_pending', 'offer_skipped', 'campaign_pending'], true)) {
             record('error', ucfirst($mode) . ': ' . $result->get_error_message());
         }
         return $result;
@@ -396,143 +409,189 @@ function skip_offer(array $offer, \WP_Error $error, string $mode, string $retry_
     return new \WP_Error('offer_skipped', $error->get_error_message());
 }
 
-function generate_locked(array $config, string $offer_id, string $country, string $mode) {
-    $day = current_datetime()->format('Y-m-d');
-    $scheduled_count = 0;
-    if ($mode === 'scheduled') {
-        $tally = get_option('udaca_daily_tally', []);
-        $scheduled_count = max($tally[$day] ?? 0, count(matching_posts('_udaca_scheduled_day', $day, DAILY_LIMIT)));
-        if ($scheduled_count >= DAILY_LIMIT) {
-            return new \WP_Error('daily_limit', 'Today’s three scheduled posts have already been generated.');
+const CAMPAIGN_JOB = 'udaca_campaign_job';
+
+function cleanup_campaign_job(array $job): void {
+    foreach ($job['attachments'] as $attachment) {
+        $media = get_post($attachment);
+        if ($media && $media->post_type === 'attachment' && !$media->post_parent) {
+            wp_delete_attachment($attachment, true);
         }
     }
-    $author = $mode === 'manual' ? get_current_user_id() : (int) $config['author'];
-    if (!$author || !user_can($author, $mode === 'scheduled' ? 'publish_posts' : 'edit_posts')) {
+}
+
+function advance_campaign_job(array $config, array &$job, $shortener) {
+    $index = count($job['attachments']);
+    if ($index < REQUIRED_IMAGES) {
+        $reference = campaign_reference($job['reference_urls']);
+        if (is_wp_error($reference)) {
+            return $reference;
+        }
+        try {
+            $original = hash_file('sha256', $reference['temp']);
+            if (!$original || (!empty($job['original_hash']) && $job['original_hash'] !== $original)) {
+                return new \WP_Error('reference_changed', 'The original product image changed during generation.');
+            }
+            $job['original_hash'] = $original;
+            $job['copy']['button_color'] = $job['copy']['button_color'] ?? offer_image_color($reference['temp']);
+            $generated = campaign_image($config, $reference['temp'], $index);
+            if (is_wp_error($generated)) {
+                return $generated;
+            }
+        } finally {
+            wp_delete_file($reference['temp']);
+        }
+        try {
+            $fingerprint = hash_file('sha256', $generated['temp']);
+            if (!$fingerprint || $fingerprint === $original || in_array($fingerprint, $job['hashes'], true)) {
+                return new \WP_Error('image_duplicate', 'The image service returned a duplicate of an earlier product image.');
+            }
+            $attachment = attach_offer_image($generated, $job['offer'], $job['copy']['images'][$index], $index + 1);
+            if (is_wp_error($attachment)) {
+                return $attachment;
+            }
+            $job['attachments'][] = $attachment;
+            $job['hashes'][] = $fingerprint;
+        } finally {
+            if (file_exists($generated['temp'])) {
+                wp_delete_file($generated['temp']);
+            }
+        }
+    }
+    if (count($job['attachments']) < REQUIRED_IMAGES) {
+        return 0;
+    }
+    $short_url = offer_short_url($shortener, $job['offer'], $job['author']);
+    if (is_wp_error($short_url)) {
+        return $short_url;
+    }
+    $post = save_draft($job['offer'], $job['language'], $job['copy'], $job['author'], $job['attachments'], $short_url);
+    if (is_wp_error($post)) {
+        return $post;
+    }
+    return $post;
+}
+
+function generate_locked(array $config, string $offer_id, string $country, string $mode) {
+    $scheduled = $mode === 'scheduled';
+    $author = $scheduled ? (int) $config['author'] : get_current_user_id();
+    if (!$author || !user_can($author, $scheduled ? 'publish_posts' : 'edit_posts')) {
         return new \WP_Error('author', 'Save a scheduled author who can publish posts.');
     }
     if ($country === 'BD') {
         return new \WP_Error('excluded_country', 'Bangladesh offers are excluded. Choose another country.');
     }
-    if (!class_exists('\SEO_Campaign_Hub\Services\ShortenerService') || !get_option('seo_campaign_hub_enable_shortener', true)) {
-        return new \WP_Error('shortener_disabled', 'Activate the URL Shortener in SEO Campaign Hub first.');
-    }
-    $shortener = new \SEO_Campaign_Hub\Services\ShortenerService();
-    $offers = offers($config, $mode === 'scheduled');
+    $offers = offers($config, $scheduled);
     if (is_wp_error($offers)) {
         return $offers;
     }
+    save_approval_shortlist($offers);
+    if (!class_exists('\SEO_Campaign_Hub\Services\ShortenerService') || !get_option('seo_campaign_hub_enable_shortener', true)) {
+        return new \WP_Error('shortener_disabled', 'Activate the URL Shortener in SEO Campaign Hub first.');
+    }
+    if (secret($config, 'gemini_key') === '') {
+        return new \WP_Error('image_key', 'Save a Gemini API key with image generation access.');
+    }
+    $shortener = new \SEO_Campaign_Hub\Services\ShortenerService();
+    $job = get_option(CAMPAIGN_JOB, []);
+    $day = current_datetime()->format('Y-m-d');
+    $scheduled_count = 0;
+    if ($scheduled) {
+        publish_rank_math_ready($offers, $shortener, $day);
+        $tally = get_option('udaca_daily_tally', []);
+        $scheduled_count = max($tally[$day] ?? 0, count(matching_posts('_udaca_scheduled_day', $day, DAILY_LIMIT)));
+        if ($scheduled_count >= DAILY_LIMIT) {
+            return new \WP_Error('daily_limit', 'Today’s three scheduled drafts have already been generated.');
+        }
+        if ($job) {
+            $accessible = false;
+            foreach ($offers as $offer) {
+                if ($offer['access'] === 'eligible' && $offer['id'] === $job['offer']['id']
+                    && $offer['country'] === $job['offer']['country'] && $offer['link'] === $job['offer']['link']) {
+                    $accessible = true;
+                    break;
+                }
+            }
+            if (!$accessible || $job['author'] !== $author || time() - $job['started'] > DAY_IN_SECONDS
+                || matching_posts('_udaca_offer_key', hash('sha256', $job['offer']['id'] . '|' . $job['offer']['country']), 1)) {
+                cleanup_campaign_job($job);
+                delete_option(CAMPAIGN_JOB);
+                return new \WP_Error('campaign_pending', 'The previous campaign changed or expired. The next run will pick a fresh offer.');
+            }
+            $result = advance_campaign_job($config, $job, $shortener);
+            if ($result === 0) {
+                update_option(CAMPAIGN_JOB, $job, false);
+                return new \WP_Error('campaign_pending', 'Product images are being generated on consecutive WordPress checks.');
+            }
+            delete_option(CAMPAIGN_JOB);
+            if (is_wp_error($result)) {
+                cleanup_campaign_job($job);
+                return skip_offer($job['offer'], $result, $mode, $job['retry_key']);
+            }
+            update_post_meta($result, '_udaca_scheduled_day', $day);
+            update_post_meta($result, '_udaca_waiting_for_rank_math', 1);
+            update_option('udaca_daily_tally', [$day => $scheduled_count + 1], false);
+            record('created', 'Draft ready. Open and save it in Rank Math. Scheduled publishing requires a current score of at least 95.', $result);
+            return $result;
+        }
+    }
+
     $countries = parse_countries($config['countries']);
-    $automatic_draft = $mode === 'manual' && $offer_id === '';
-    $rejected_offers = 0;
+    $failed = 0;
     foreach (rank_offers($offers) as $offer) {
         if (($offer_id !== '' && $offer['id'] !== $offer_id) || ($country !== '' && $offer['country'] !== $country)) {
             continue;
         }
+        if ($offer['access'] !== 'eligible') {
+            if ($offer_id !== '' && $country !== '') {
+                return new \WP_Error('approval_required', 'AdCombo approval is pending, restricted, or unverified for this market. See the approval shortlist.');
+            }
+            continue;
+        }
         $language = country_language($offer, $countries);
-        if ($offer['link'] === '' || $language === '' || matching_posts('_udaca_offer_key', hash('sha256', $offer['id'] . '|' . $offer['country']), 1)) {
+        if ($offer['link'] === '' || $language === '' || matching_posts('_udaca_offer_key', hash('sha256', $offer['id'] . '|' . $offer['country']), 1)
+            || ($job && $job['offer']['id'] === $offer['id'] && $job['offer']['country'] === $offer['country'])) {
             continue;
         }
-        $retry_key = 'udaca_offer_' . md5($offer['id'] . '|' . $offer['country'] . '|' . implode('|', $offer['images']) . '|' . $offer['link']);
-        if (count($offer['images']) < REQUIRED_IMAGES) {
-            if ($mode === 'manual' && !$automatic_draft) {
-                return new \WP_Error('image', sprintf(
-                    'Offer %s (%s) has %d distinct image URLs. Add approved images in Product image overrides until it has at least three.',
-                    $offer['id'], $offer['country'], count($offer['images'])
-                ));
+        $retry_key = 'udaca_offer_' . md5($offer['id'] . '|' . $offer['country'] . '|' . $offer['link']);
+        if ($scheduled && get_transient($retry_key)) {
+            continue;
+        }
+
+        $landing = campaign_landing($offer);
+        if (is_wp_error($landing) || !$landing['images']) {
+            $error = is_wp_error($landing) ? $landing : new \WP_Error('reference_image', 'The original product image was missing. Add an approved photo URL in Product image overrides.');
+            if ($offer_id !== '' || ++$failed >= 3) {
+                return skip_offer($offer, $error, $mode, $retry_key);
             }
             continue;
         }
-        if ($mode === 'scheduled' && get_transient($retry_key)) {
-            continue;
+        $offer['landing_text'] = $landing['text'];
+        $copy = draft_copy($config, $offer, $language);
+        if (is_wp_error($copy)) {
+            return skip_offer($offer, $copy, $mode, $retry_key);
         }
-        if ($automatic_draft && $rejected_offers >= 3) {
-            break;
+        $job = [
+            'offer' => $offer, 'copy' => $copy, 'language' => $language, 'author' => $author,
+            'reference_urls' => $landing['images'], 'attachments' => [], 'hashes' => [],
+            'retry_key' => $retry_key, 'started' => time(),
+        ];
+        if ($scheduled) {
+            update_option(CAMPAIGN_JOB, $job, false);
+            return new \WP_Error('campaign_pending', 'Article prepared. The next WordPress checks will generate the three product images.');
         }
-        $images = [];
-        $attachments = [];
-        $complete = false;
-        try {
-            foreach ($offer['images'] as $url) {
-                $image = download_offer_image($url);
-                if (is_wp_error($image)) {
-                    continue;
-                }
-                $fingerprint = hash_file('sha256', $image['temp']);
-                if (!$fingerprint || isset($images[$fingerprint])) {
-                    wp_delete_file($image['temp']);
-                    continue;
-                }
-                $images[$fingerprint] = $image;
-                if (count($images) === REQUIRED_IMAGES) {
-                    break;
-                }
-            }
-            if (count($images) !== REQUIRED_IMAGES) {
-                $problem = new \WP_Error('image', sprintf(
-                    'Offer %s (%s) has %d usable product images out of %d URLs tested. Three distinct, downloadable images are required.',
-                    $offer['id'], $offer['country'], count($images), count($offer['images'])
-                ));
-                if ($automatic_draft) {
-                    record('warning', $problem->get_error_message());
-                    $rejected_offers++;
-                    continue;
-                }
-                return skip_offer($offer, $problem, $mode, $retry_key);
-            }
-            $tracking = check_tracking_url($offer['link']);
-            if (is_wp_error($tracking)) {
-                if ($automatic_draft) {
-                    record('warning', sprintf('Skipped offer %s (%s): %s', $offer['id'], $offer['country'], $tracking->get_error_message()));
-                    $rejected_offers++;
-                    continue;
-                }
-                return skip_offer($offer, $tracking, $mode, $retry_key);
-            }
-            $copy = draft_copy($config, $offer, $language);
-            if (is_wp_error($copy)) {
-                return skip_offer($offer, $copy, $mode, $retry_key);
-            }
-            foreach (array_values($images) as $index => $image) {
-                $attachment = attach_offer_image($image, $offer, $copy['images'][$index], $index + 1);
-                if (is_wp_error($attachment)) {
-                    return $attachment;
-                }
-                $attachments[] = $attachment;
-            }
-            $short_url = offer_short_url($shortener, $offer, $author);
-            $post = is_wp_error($short_url) ? $short_url : save_draft($offer, $language, $copy, $author, $attachments, $short_url);
-            if (is_wp_error($post)) {
-                return $post;
-            }
-            $complete = true;
-        } finally {
-            foreach ($images as $image) {
-                if (file_exists($image['temp'])) {
-                    wp_delete_file($image['temp']);
-                }
-            }
-            if (!$complete) {
-                foreach ($attachments as $attachment) {
-                    wp_delete_attachment($attachment, true);
-                }
-            }
+
+        do {
+            $post = advance_campaign_job($config, $job, $shortener);
+        } while ($post === 0);
+        if (is_wp_error($post)) {
+            cleanup_campaign_job($job);
+            return $post;
         }
-        if ($mode === 'scheduled') {
-            update_post_meta($post, '_udaca_scheduled_day', $day);
-            $published = wp_update_post(['ID' => $post, 'post_status' => 'publish'], true);
-            if (is_wp_error($published) || !$published || get_post_status($post) !== 'publish') {
-                delete_post_meta($post, '_udaca_scheduled_day');
-                record('error', 'WordPress kept the scheduled post as a draft because it could not publish it.', $post);
-                return new \WP_Error('publish', 'WordPress could not publish the scheduled post.');
-            }
-            update_option('udaca_daily_tally', [$day => $scheduled_count + 1], false);
-        }
-        $event = $mode === 'scheduled' ? 'Published' : 'Created draft for';
-        record('created', sprintf('%s offer %s (%s) using %s.', $event, $offer['id'], $offer['country'], ucfirst($copy['provider'])), $post);
+        update_post_meta($post, '_udaca_waiting_for_rank_math', 1);
+        update_post_meta($post, '_udaca_manual_draft', 1);
+        record('created', 'Test draft ready. Open and save it to see Rank Math’s actual score.', $post);
         return $post;
     }
-    if ($automatic_draft && $rejected_offers > 0) {
-        return new \WP_Error('no_offer', 'The checked offers failed image or tracking checks. See the posting history for offer IDs and details.');
-    }
-    return new \WP_Error('no_offer', 'No new eligible offer was found. Check the offer ID, country, three product images and tracking link. Existing drafts and trashed posts are skipped.');
+    return new \WP_Error('no_offer', 'No unused eligible offer with a usable affiliate landing page was found. See the approval shortlist and posting history.');
 }

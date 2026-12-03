@@ -98,7 +98,7 @@ function offers(array $config, bool $scan_catalog = false) {
 }
 
 function catalog_offers(array $config, string $url, array $headers, string $key) {
-    $signature = hash('sha256', serialize([$url, $headers, $config['paths'], $config['links'], $config['image_overrides'] ?? '', 2]));
+    $signature = hash('sha256', serialize([$url, $headers, $config['paths'], $config['links'], $config['image_overrides'] ?? '', $config['confirmed_offers'] ?? '', 3]));
     $scan = get_transient('udaca_catalog');
     if (!is_array($scan) || $scan['signature'] !== $signature) {
         $scan = ['signature' => $signature, 'page' => 1, 'count' => 0, 'offers' => [], 'complete' => false];
@@ -119,7 +119,7 @@ function catalog_offers(array $config, string $url, array $headers, string $key)
         }
         // Only actionable offers need to be retained across cron requests.
         foreach ($page_offers as $offer) {
-            if ($offer['link'] !== '') {
+            if ($offer['link'] !== '' || in_array($offer['access'], ['approval', 'unknown'], true)) {
                 $scan['offers'][$offer['id'] . ':' . $offer['country']] = $offer;
             }
         }
@@ -162,6 +162,7 @@ function normalize_offers(array $config, array $data, string $key, bool $scannin
         }
     }
     $image_overrides = offer_image_overrides($config['image_overrides'] ?? '');
+    $confirmed = confirmed_offer_markets($config['confirmed_offers'] ?? '');
     $normalized = [];
     $valid_market = false;
     foreach ($rows as $row) {
@@ -170,7 +171,7 @@ function normalize_offers(array $config, array $data, string $key, bool $scannin
         }
         $id = feed_text(feed_value($row, 'id', $mapping, ['id', 'offer_id', 'offerId']));
         $name = feed_text(feed_value($row, 'name', $mapping, ['name', 'title', 'offer_name', 'product.name']));
-        if ($id === '' || $name === '') {
+        if ($id === '' || $name === '' || $id === '40806' || preg_match('/\btotalok\b/i', $name)) {
             continue;
         }
         $status = strtolower(feed_text(feed_value($row, 'status', $mapping, ['status'])));
@@ -185,6 +186,7 @@ function normalize_offers(array $config, array $data, string $key, bool $scannin
             $geo = [$geo];
         }
         foreach ((array) $geo as $country) {
+            $market = is_array($country) ? $country : [];
             $country = is_array($country) ? ($country['code'] ?? $country['iso2'] ?? $country['country_code'] ?? '') : $country;
             $country = strtoupper(feed_text($country));
             if (!preg_match('/^[A-Z]{2}$/D', $country)) {
@@ -194,7 +196,10 @@ function normalize_offers(array $config, array $data, string $key, bool $scannin
             if ($country === 'BD') {
                 continue;
             }
-            $link = http_url($links[$id . ':' . $country] ?? $links[$id] ?? feed_value($row, 'tracking_url', $mapping, ['tracking_url', 'tracking_link', 'affiliate_url', 'affiliate_link', 'tracking.url']));
+            $access = offer_access($row, $market, $mapping, in_array(strtoupper($id) . ':' . $country, $confirmed, true));
+            $tracking_paths = ['tracking_url', 'tracking_link', 'affiliate_url', 'affiliate_link', 'tracking.url'];
+            $link = http_url($links[$id . ':' . $country] ?? $links[$id] ?? feed_value($market, 'tracking_url', $mapping, $tracking_paths)
+                ?? feed_value($row, 'tracking_url', $mapping, $tracking_paths));
             $images = array_merge($image_overrides[$id . ':' . $country] ?? [], $image_overrides[$id] ?? []);
             $image_paths = ['image_url', 'image', 'preview_image', 'product.image_url', 'product.image', 'images', 'product.images', 'gallery'];
             foreach (isset($mapping['image']) ? [$mapping['image']] : $image_paths as $image_path) {
@@ -226,7 +231,7 @@ function normalize_offers(array $config, array $data, string $key, bool $scannin
                 $value = rtrim(feed_text(feed_value($row, $metric, $mapping, $paths)), '%');
                 $performance[$metric] = is_numeric($value) && (float) $value > 0 ? (float) $value : 0;
             }
-            $normalized[] = compact('id', 'name', 'country', 'link', 'image', 'images', 'price', 'currency', 'description', 'language', 'performance');
+            $normalized[] = compact('id', 'name', 'country', 'link', 'image', 'images', 'price', 'currency', 'description', 'language', 'performance', 'access');
         }
     }
     if ($rows && !$valid_market && !$scanning) {
