@@ -214,6 +214,76 @@ function offer_short_url($shortener, array $offer, int $author) {
     return $expected_url;
 }
 
+function offer_button_color(int $attachment): ?array {
+    $file = get_attached_file($attachment);
+    if (!$file || !is_readable($file) || !function_exists('imagecreatefromstring')) {
+        return null;
+    }
+    $thumbnail = image_get_intermediate_size($attachment, 'thumbnail');
+    if (!empty($thumbnail['file'])) {
+        $file = dirname($file) . '/' . wp_basename($thumbnail['file']);
+    }
+    $size = wp_getimagesize($file);
+    if (!$size || $size[0] * $size[1] > 2500000) {
+        return null;
+    }
+    $data = file_get_contents($file);
+    $image = $data !== false ? @imagecreatefromstring($data) : false;
+    if (!$image) {
+        return null;
+    }
+
+    $colors = [];
+    for ($x = 3; $x <= 7; $x++) {
+        for ($y = 2; $y <= 8; $y++) {
+            $pixel = imagecolorat($image, (int) floor($x * $size[0] / 10), (int) floor($y * $size[1] / 10));
+            $rgb = imagecolorsforindex($image, $pixel);
+            if ($rgb['alpha'] > 32) {
+                continue;
+            }
+            $channels = [$rgb['red'], $rgb['green'], $rgb['blue']];
+            $quantized = array_map(static function (int $level): int {
+                return intdiv($level, 48);
+            }, $channels);
+            $key = implode('-', $quantized);
+            $sample = $colors[$key] ?? ['weight' => 0, 'rgb' => $channels];
+            $sample['weight'] += max($channels) - min($channels) >= 40 ? 2 : 1;
+            $colors[$key] = $sample;
+        }
+    }
+    imagedestroy($image);
+    if (!$colors) {
+        return null;
+    }
+    $weights = array_column($colors, 'weight');
+    $selected = array_values($colors)[array_search(max($weights), $weights, true)]['rgb'];
+    $linear = array_map(static function (int $level): float {
+        $value = $level / 255;
+        return $value <= 0.04045 ? $value / 12.92 : pow(($value + 0.055) / 1.055, 2.4);
+    }, $selected);
+    $luminance = $linear[0] * 0.2126 + $linear[1] * 0.7152 + $linear[2] * 0.0722;
+
+    return [
+        'background' => sprintf('#%02x%02x%02x', ...$selected),
+        'text' => $luminance > 0.179 ? '#000000' : '#ffffff',
+    ];
+}
+
+function offer_button(string $short_url, string $label, ?array $color): string {
+    $attributes = '';
+    $classes = 'wp-block-button__link wp-element-button';
+    $style = '';
+    if ($color) {
+        $attributes = ' ' . wp_json_encode(['style' => ['color' => $color]]);
+        $classes = 'wp-block-button__link has-text-color has-background wp-element-button';
+        $style = ' style="color:' . esc_attr($color['text']) . ';background-color:' . esc_attr($color['background']) . '"';
+    }
+    return "\n<!-- wp:buttons -->\n<div class=\"wp-block-buttons\"><!-- wp:button" . $attributes . ' -->'
+        . '<div class="wp-block-button"><a class="' . $classes . '" href="' . esc_url($short_url)
+        . '" rel="sponsored nofollow noopener" target="_blank"' . $style . '>'
+        . esc_html($label) . "</a></div><!-- /wp:button --></div>\n<!-- /wp:buttons -->\n";
+}
+
 function save_draft(array $offer, string $language, array $copy, int $author, array $attachments, string $short_url) {
     $figures = [];
     foreach ($attachments as $index => $attachment) {
@@ -226,7 +296,15 @@ function save_draft(array $offer, string $language, array $copy, int $author, ar
 
     $html = '<p><small>' . esc_html($copy['disclosure']) . '</small></p>' . "\n";
     $html .= '<p>' . esc_html($copy['intro']) . '</p>' . "\n";
+    $button = offer_button($short_url, $copy['cta'], offer_button_color($attachments[0]));
+    $html .= $button;
     $section_count = count($copy['sections']);
+    $button_sections = array_filter([
+        (int) ceil($section_count / 3),
+        (int) ceil(2 * $section_count / 3),
+    ], static function (int $completed_sections) use ($section_count): bool {
+        return $completed_sections < $section_count;
+    });
     foreach ($copy['sections'] as $index => $section) {
         if ($figures && $index === (int) floor((REQUIRED_IMAGES - count($figures)) * $section_count / REQUIRED_IMAGES)) {
             $html .= array_shift($figures);
@@ -235,14 +313,15 @@ function save_draft(array $offer, string $language, array $copy, int $author, ar
         foreach (preg_split('/\R\s*\R/u', $section['body'], -1, PREG_SPLIT_NO_EMPTY) as $paragraph) {
             $html .= '<p>' . esc_html($paragraph) . '</p>' . "\n";
         }
+        if (in_array($index + 1, $button_sections, true)) {
+            $html .= $button;
+        }
     }
     $html .= implode('', $figures);
     if ($offer['price'] !== '') {
         $html .= '<p><strong>' . esc_html($copy['price_label']) . '</strong> ' . esc_html(trim($offer['price'] . ' ' . $offer['currency'])) . '</p>' . "\n";
     }
-    $html .= '<!-- wp:buttons --><div class="wp-block-buttons"><!-- wp:button --><div class="wp-block-button">'
-        . '<a class="wp-block-button__link wp-element-button" href="' . esc_url($short_url) . '" rel="sponsored nofollow noopener" target="_blank">'
-        . esc_html($copy['cta']) . '</a></div><!-- /wp:button --></div><!-- /wp:buttons -->';
+    $html .= $button;
     $post = wp_insert_post(wp_slash([
         'post_title' => $copy['title'], 'post_excerpt' => $copy['seo_description'], 'post_content' => $html,
         'post_type' => 'post', 'post_status' => 'draft', 'post_author' => $author,
@@ -269,7 +348,7 @@ function save_draft(array $offer, string $language, array $copy, int $author, ar
         }
     }
     if (!set_post_thumbnail($post, $attachments[0]) || (int) get_post_thumbnail_id($post) !== $attachments[0]
-        || strpos($saved_content, esc_url($short_url)) === false) {
+        || substr_count($saved_content, 'href="' . esc_url($short_url) . '"') !== count($button_sections) + 2) {
         wp_delete_post($post, true);
         return new \WP_Error('save', 'WordPress did not retain the featured image and affiliate short link in the saved post.');
     }
